@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     TRAFFIC_MODERATE_INTERVAL: int = 600     # some incidents
     TRAFFIC_ALERT_INTERVAL: int = 300        # severe/red incident
     TRAFFIC_MANUAL_MIN_INTERVAL: int = 60    # min gap for ?refresh=1
-    TOMTOM_DAILY_BUDGET: int = 200           # all TomTom requests per UTC day
+    TOMTOM_DAILY_BUDGET: int = 2500          # safety cap for all TomTom requests per UTC day; set to your plan's quota
     TOMTOM_BUDGET_LOW_PCT: float = 0.8
     TOMTOM_USAGE_FILE: str = os.path.join(
         os.path.dirname(__file__), "..", "..", "config", "tomtom_usage.json"

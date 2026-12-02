@@ -40,6 +40,12 @@ export class EncompassingCylinderHUD {
     this.group = new THREE.Group();
     this.scene.add(this.group);
 
+    this.canvasTiles = !!this.config.canvasTiles;
+    this.canvasTileState = [];
+    this.missionStartMs = Date.now();
+    this.currentIdleElapsedMs = 0;
+    this.currentIsIdle = false;
+
     // Weather state (populated from /api/weather; never fabricate fake temperatures)
     this.weatherData = {
       location: 'Yokneam Illit / Carmel Ridge',
@@ -70,7 +76,12 @@ export class EncompassingCylinderHUD {
       const res = await fetch('/api/weather');
       if (res.ok) {
         this.weatherData = await res.json();
-        this.updateWeatherContent();
+        if (this.canvasTiles) {
+          this.markCanvasTileDirty(3);
+          this.markCanvasTileDirty(6);
+        } else {
+          this.updateWeatherContent();
+        }
         return;
       }
     } catch (e) {
@@ -82,7 +93,12 @@ export class EncompassingCylinderHUD {
         condition: 'WEATHER UNAVAILABLE',
         icon: 'cloudy'
       };
-      this.updateWeatherContent();
+      if (this.canvasTiles) {
+        this.markCanvasTileDirty(3);
+        this.markCanvasTileDirty(6);
+      } else {
+        this.updateWeatherContent();
+      }
     }
   }
 
@@ -92,6 +108,18 @@ export class EncompassingCylinderHUD {
   }
 
   buildVectorHUD() {
+    // Clear old canvas tile resources
+    for (const state of this.canvasTileState) {
+      if (state.texture) state.texture.dispose();
+      if (state.mesh) {
+        this.group.remove(state.mesh);
+        if (state.mesh.geometry) state.mesh.geometry.dispose();
+        if (state.mesh.material) state.mesh.material.dispose();
+      }
+    }
+    this.canvasTileState = [];
+    this.missionStartMs = Date.now();
+
     // Clear old 3D vector objects
     while (this.group.children.length > 0) {
       const obj = this.group.children.pop();
@@ -159,9 +187,475 @@ export class EncompassingCylinderHUD {
     });
     this.group.add(new THREE.LineSegments(frameGeo, frameMat));
 
+    if (this.config.canvasTiles) {
+      this.buildCanvasTiles();
+      return;
+    }
+
     // Build the 8 static & dynamic vector content screens
     for (let i = 0; i < this.numSegments; i++) {
       this.buildSegmentContent(i);
+    }
+  }
+
+  buildCanvasTiles() {
+    const intervals = [250, 1000, 60000, 0, 1000, 1000, 900000, 900000];
+    const span = this.angleSpan * 0.94;
+    const R = this.radius * 0.997;
+    const W = 1024;
+    const H = 512;
+
+    for (let i = 0; i < this.numSegments; i++) {
+      const start = i * this.angleSpan - span * 0.5;
+      const canvas = document.createElement('canvas');
+      canvas.width = W;
+      canvas.height = H;
+      const ctx = canvas.getContext('2d');
+
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.anisotropy = 8;
+      texture.minFilter = THREE.LinearMipmapLinearFilter;
+      texture.magFilter = THREE.LinearFilter;
+      texture.wrapS = THREE.RepeatWrapping;
+      texture.repeat.x = -1; // BackSide renders the inner surface; flip U so text reads correctly
+      texture.offset.x = 1;
+
+      const geo = new THREE.CylinderGeometry(R, R, this.barHeight, 32, 1, true, start, span);
+      const mat = new THREE.MeshBasicMaterial({
+        map: texture,
+        transparent: true,
+        side: THREE.BackSide,
+        depthWrite: false,
+        blending: THREE.NormalBlending
+      });
+
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.y = this.baseY + this.barHeight * 0.5;
+      this.group.add(mesh);
+
+      const state = {
+        canvas,
+        ctx,
+        texture,
+        mesh,
+        lastDraw: 0,
+        dirty: true,
+        interval: intervals[i] !== undefined ? intervals[i] : 1000
+      };
+      this.canvasTileState.push(state);
+      this.drawCanvasTile(i);
+    }
+  }
+
+  drawCanvasWeatherIcon(ctx, iconType, cx, cy, scale = 1.0) {
+    const drawSun = (x, y, r) => {
+      ctx.save();
+      ctx.strokeStyle = '#ffe600';
+      ctx.fillStyle = 'rgba(255, 230, 0, 0.16)';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      const rIn = r * 1.35;
+      const rOut = r * 1.9;
+      ctx.beginPath();
+      for (let k = 0; k < 8; k++) {
+        const a = (k / 8) * Math.PI * 2;
+        ctx.moveTo(x + Math.cos(a) * rIn, y + Math.sin(a) * rIn);
+        ctx.lineTo(x + Math.cos(a) * rOut, y + Math.sin(a) * rOut);
+      }
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    const drawCloud = (x, y, s) => {
+      ctx.save();
+      ctx.strokeStyle = '#70d8ff';
+      ctx.fillStyle = 'rgba(112, 216, 255, 0.12)';
+      ctx.lineWidth = 4;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.arc(x - 36 * s, y + 8 * s, 24 * s, Math.PI * 0.5, Math.PI * 1.55);
+      ctx.arc(x - 8 * s, y - 14 * s, 32 * s, Math.PI * 1.05, Math.PI * 1.95);
+      ctx.arc(x + 30 * s, y + 4 * s, 26 * s, Math.PI * 1.45, Math.PI * 0.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    switch (iconType) {
+      case 'sunny': {
+        drawSun(cx, cy, 34 * scale);
+        break;
+      }
+      case 'partly': {
+        drawSun(cx + 28 * scale, cy - 26 * scale, 22 * scale);
+        drawCloud(cx - 8 * scale, cy + 12 * scale, 0.9 * scale);
+        break;
+      }
+      case 'drizzle':
+      case 'rain': {
+        const heavy = iconType === 'rain';
+        drawCloud(cx, cy - 20 * scale, 0.92 * scale);
+        ctx.save();
+        ctx.strokeStyle = '#00e5ff';
+        ctx.lineWidth = heavy ? 4 : 3;
+        ctx.lineCap = 'round';
+        const xs = [-36, -12, 12, 36];
+        const lenY = (heavy ? 36 : 20) * scale;
+        const dx = (heavy ? -12 : -6) * scale;
+        ctx.beginPath();
+        xs.forEach((ox, idx) => {
+          const sx = cx + ox * scale;
+          const sy = cy + (20 + (idx % 2) * 10) * scale;
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(sx + dx, sy + lenY);
+        });
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'storm': {
+        drawCloud(cx, cy - 22 * scale, 0.92 * scale);
+        ctx.save();
+        ctx.strokeStyle = '#ffe600';
+        ctx.lineWidth = 4.5;
+        ctx.lineJoin = 'miter';
+        ctx.beginPath();
+        ctx.moveTo(cx + 8 * scale, cy + 12 * scale);
+        ctx.lineTo(cx - 14 * scale, cy + 40 * scale);
+        ctx.lineTo(cx + 4 * scale, cy + 40 * scale);
+        ctx.lineTo(cx - 10 * scale, cy + 72 * scale);
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'snow': {
+        drawCloud(cx, cy - 22 * scale, 0.92 * scale);
+        ctx.save();
+        ctx.strokeStyle = '#e0f7fa';
+        ctx.lineWidth = 3;
+        ctx.lineCap = 'round';
+        const centers = [
+          [cx - 32 * scale, cy + 36 * scale],
+          [cx, cy + 52 * scale],
+          [cx + 32 * scale, cy + 36 * scale]
+        ];
+        const r = 11 * scale;
+        const d = r * 0.72;
+        ctx.beginPath();
+        centers.forEach(([fx, fy]) => {
+          ctx.moveTo(fx - r, fy); ctx.lineTo(fx + r, fy);
+          ctx.moveTo(fx, fy - r); ctx.lineTo(fx, fy + r);
+          ctx.moveTo(fx - d, fy - d); ctx.lineTo(fx + d, fy + d);
+          ctx.moveTo(fx - d, fy + d); ctx.lineTo(fx + d, fy - d);
+        });
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'fog': {
+        drawCloud(cx, cy - 22 * scale, 0.88 * scale);
+        ctx.save();
+        ctx.strokeStyle = '#70d8ff';
+        ctx.lineWidth = 4;
+        ctx.lineCap = 'round';
+        const lines = [
+          [-50, 26, 50],
+          [-40, 42, 46],
+          [-54, 58, 38]
+        ];
+        ctx.beginPath();
+        lines.forEach(([x1, oy, x2]) => {
+          ctx.moveTo(cx + x1 * scale, cy + oy * scale);
+          ctx.lineTo(cx + x2 * scale, cy + oy * scale);
+        });
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'cloudy':
+      default: {
+        drawCloud(cx, cy + 4 * scale, 1.0 * scale);
+        break;
+      }
+    }
+  }
+
+  drawCanvasTile(i) {
+    const state = this.canvasTileState[i];
+    if (!state) return;
+
+    const { canvas, ctx, texture } = state;
+    const W = canvas.width;
+    const H = canvas.height;
+    const CX = W * 0.5;
+
+    const CYAN = '#00e5ff';
+    const AMBER = '#ffe600';
+    const PALE = '#70d8ff';
+    const MINT = '#00ffcc';
+    const RED = '#ff2244';
+
+    const drawText = (text, x, y, size, color, align = 'center', maxWidth = undefined) => {
+      ctx.textAlign = align;
+      ctx.textBaseline = 'middle';
+      ctx.font = '600 ' + size + 'px "Courier New", monospace';
+      ctx.fillStyle = color;
+      if (maxWidth !== undefined) {
+        ctx.fillText(text, x, y, maxWidth);
+      } else {
+        ctx.fillText(text, x, y);
+      }
+    };
+
+    const fmtVal = (v) => (v !== null && v !== undefined && !Number.isNaN(v) ? `${v}` : '--');
+
+    const formatIsraelDate = (dateObj) => {
+      try {
+        return new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Asia/Jerusalem',
+          weekday: 'short',
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric'
+        }).format(dateObj).toUpperCase();
+      } catch (e) {
+        return dateObj.toDateString().toUpperCase();
+      }
+    };
+
+    const getDayOfYear = (dateObj) => {
+      try {
+        const parts = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Asia/Jerusalem',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit'
+        }).formatToParts(dateObj);
+        const y = Number(parts.find((p) => p.type === 'year')?.value);
+        const m = Number(parts.find((p) => p.type === 'month')?.value);
+        const d = Number(parts.find((p) => p.type === 'day')?.value);
+        if (y && m && d) {
+          return Math.floor((Date.UTC(y, m - 1, d) - Date.UTC(y, 0, 0)) / 86400000);
+        }
+      } catch (e) { /* fallback below */ }
+      const start = new Date(dateObj.getFullYear(), 0, 0);
+      return Math.floor((dateObj - start) / 86400000);
+    };
+
+    // Clear and paint subtle tactical panel backing
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(1, 12, 26, 0.42)';
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle corner accent ticks
+    ctx.strokeStyle = 'rgba(0, 229, 255, 0.35)';
+    ctx.lineWidth = 2;
+    const m = 18;
+    const c = 24;
+    ctx.beginPath();
+    ctx.moveTo(m, m + c); ctx.lineTo(m, m); ctx.lineTo(m + c, m);
+    ctx.moveTo(W - m - c, m); ctx.lineTo(W - m, m); ctx.lineTo(W - m, m + c);
+    ctx.moveTo(m, H - m - c); ctx.lineTo(m, H - m); ctx.lineTo(m + c, H - m);
+    ctx.moveTo(W - m - c, H - m); ctx.lineTo(W - m, H - m); ctx.lineTo(W - m, H - m - c);
+    ctx.stroke();
+
+    const now = new Date();
+
+    switch (i) {
+      case 0: {
+        const timeoutMs = this.config.idleTimeoutMs || 30000;
+        const timeoutSec = timeoutMs / 1000;
+        const elapsed = this.currentIdleElapsedMs || 0;
+        const progress = Math.max(0, Math.min(1, elapsed / timeoutMs));
+        const remainingSec = Math.max(0, timeoutSec * (1 - progress));
+        const isIdle = this.currentIsIdle || remainingSec <= 0;
+
+        drawText('// INACTIVITY COUNTDOWN //', CX, 52, 26, CYAN);
+
+        if (isIdle) {
+          drawText('AUTO-ORBIT ACTIVE', CX, 198, 62, AMBER, 'center', W - 80);
+        } else {
+          const valColor = remainingSec <= 5 ? RED : CYAN;
+          drawText(`${remainingSec.toFixed(1)}s`, CX, 198, 96, valColor);
+        }
+
+        // Progress bar
+        const barW = 760;
+        const barH = 40;
+        const barX = (W - barW) * 0.5;
+        const barY = 286;
+        const barFrac = isIdle ? 1 : (1 - progress);
+        const fillColor = isIdle ? AMBER : (remainingSec <= 5 ? RED : CYAN);
+
+        ctx.fillStyle = 'rgba(0, 229, 255, 0.08)';
+        ctx.fillRect(barX, barY, barW, barH);
+        ctx.fillStyle = fillColor;
+        ctx.fillRect(barX + 4, barY + 4, Math.max(0, (barW - 8) * barFrac), barH - 8);
+
+        // Tactical 10% tick dividers over the bar
+        ctx.strokeStyle = 'rgba(1, 12, 26, 0.75)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (let t = 1; t < 10; t++) {
+          const tx = barX + (barW * t) / 10;
+          ctx.moveTo(tx, barY + 2);
+          ctx.lineTo(tx, barY + barH - 2);
+        }
+        ctx.stroke();
+
+        ctx.strokeStyle = isIdle ? AMBER : CYAN;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(barX, barY, barW, barH);
+
+        const subLabel = isIdle
+          ? 'ORBIT ENGAGED // INTERACT TO PAUSE'
+          : `ELAPSED ${(elapsed / 1000).toFixed(1)}S / ${timeoutSec.toFixed(0)}S`;
+        drawText(subLabel, CX, 366, 22, PALE);
+        drawText(`[AUTO-ORBIT ARMED // IDLE ${Math.round(timeoutSec)}S]`, CX, H - 40, 22, PALE);
+        break;
+      }
+
+      case 1: {
+        let timeStr = '';
+        try {
+          timeStr = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Jerusalem',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: false
+          }).format(now);
+        } catch (e) {
+          timeStr = now.toTimeString().substring(0, 8);
+        }
+        drawText('// REAL-TIME CLOCK //', CX, 52, 26, CYAN);
+        drawText(timeStr, CX, 226, 110, CYAN);
+        drawText('LOCAL // ASIA/JERUSALEM', CX, 344, 28, PALE);
+        drawText(formatIsraelDate(now), CX, H - 40, 22, PALE);
+        break;
+      }
+
+      case 2: {
+        const dateStr = formatIsraelDate(now);
+        const doy = getDayOfYear(now);
+        drawText('// OPERATIONAL CALENDAR //', CX, 52, 26, CYAN);
+        drawText(dateStr, CX, 224, 58, AMBER, 'center', W - 80);
+        drawText(`DAY OF YEAR: ${doy} // TACTICAL CYCLE`, CX, 336, 28, PALE, 'center', W - 80);
+        drawText('TELEMETRY EPOCH: ACTIVE', CX, H - 40, 22, PALE);
+        break;
+      }
+
+      case 3: {
+        const w = this.weatherData || {};
+        const t = fmtVal(w.temperature);
+        const tMin = fmtVal(w.temp_min);
+        const tMax = fmtVal(w.temp_max);
+        const cond = (w.condition || '--').toUpperCase();
+        const hum = fmtVal(w.humidity);
+        const wind = fmtVal(w.wind_kmh);
+        const windDir = w.wind_dir ? `${w.wind_dir}`.toUpperCase() : '--';
+
+        drawText('// METEOROLOGICAL TELEMETRY //', CX, 52, 26, CYAN);
+        this.drawCanvasWeatherIcon(ctx, w.icon, 210, 255, 1.0);
+        drawText(`TEMP: ${t} C`, 360, 186, 56, AMBER, 'left', 620);
+        drawText(`RANGE: ${tMin} C - ${tMax} C`, 360, 266, 32, CYAN, 'left', 620);
+        drawText(`COND: ${cond}`, 360, 334, 26, PALE, 'left', 620);
+        drawText(`HUM: ${hum}%  WIND: ${wind} KM/H ${windDir}`, CX, H - 40, 22, PALE, 'center', W - 64);
+        break;
+      }
+
+      case 4: {
+        const elapsedSec = Math.max(0, Math.floor((Date.now() - this.missionStartMs) / 1000));
+        const hrs = Math.floor(elapsedSec / 3600).toString().padStart(2, '0');
+        const mins = Math.floor((elapsedSec % 3600) / 60).toString().padStart(2, '0');
+        const secs = (elapsedSec % 60).toString().padStart(2, '0');
+
+        drawText('// MISSION ELAPSED TIME //', CX, 52, 26, CYAN);
+        drawText(`T+ ${hrs}:${mins}:${secs}`, CX, 232, 96, CYAN, 'center', W - 80);
+        drawText('CONTINUOUS TELEMETRY STREAM', CX, 344, 26, PALE);
+        drawText('[CINEMATIC MONITORING ACTIVE]', CX, H - 40, 22, PALE);
+        break;
+      }
+
+      case 5: {
+        const zHours = now.getUTCHours().toString().padStart(2, '0');
+        const zMins = now.getUTCMinutes().toString().padStart(2, '0');
+        const zSecs = now.getUTCSeconds().toString().padStart(2, '0');
+
+        drawText('// UNIVERSAL TIME (ZULU) //', CX, 52, 26, CYAN);
+        drawText(`${zHours}:${zMins}:${zSecs} Z`, CX, 226, 110, MINT, 'center', W - 64);
+        drawText('GLOBAL UTC MASTER SYNC', CX, 344, 28, PALE);
+        drawText('ZERO DRIFT // TIME PROTOCOL', CX, H - 40, 22, PALE);
+        break;
+      }
+
+      case 6: {
+        const w = this.weatherData || {};
+        const t = fmtVal(w.temperature);
+        const hum = fmtVal(w.humidity);
+        const wind = fmtVal(w.wind_kmh);
+        const windDir = w.wind_dir ? `${w.wind_dir}`.toUpperCase() : '--';
+        const cond = (w.condition || '--').toUpperCase();
+
+        drawText('// CARMEL RIDGE WEATHER //', CX, 52, 26, CYAN);
+        drawText(`TEMP: ${t} C`, CX, 184, 52, AMBER, 'center', W - 80);
+        drawText(`HUM: ${hum}%`, CX, 266, 36, CYAN, 'center', W - 80);
+        drawText(`WIND: ${wind} KM/H ${windDir}`, CX, 338, 34, PALE, 'center', W - 80);
+        drawText(`MICROCLIMATE: ${cond}`, CX, H - 40, 22, PALE, 'center', W - 64);
+        break;
+      }
+
+      case 7: {
+        const lat = Number.isFinite(this.config.centerLat) ? this.config.centerLat : 32.6595;
+        const lon = Number.isFinite(this.config.centerLon) ? this.config.centerLon : 35.1090;
+        const latHem = lat >= 0 ? 'N' : 'S';
+        const lonHem = lon >= 0 ? 'E' : 'W';
+        const radiusKm = Number.isFinite(this.config.radiusKm) ? this.config.radiusKm : this.radius;
+        const gridKm = radiusKm / 4;
+
+        drawText('// RADAR ANCHOR STATUS //', CX, 52, 26, CYAN);
+        drawText(
+          `${Math.abs(lat).toFixed(4)} ${latHem}, ${Math.abs(lon).toFixed(4)} ${lonHem}`,
+          CX, 218, 48, CYAN, 'center', W - 80
+        );
+        drawText(
+          `RADIUS: ${radiusKm.toFixed(1)} KM | GRID: ${gridKm.toFixed(1)} KM`,
+          CX, 322, 30, PALE, 'center', W - 80
+        );
+        drawText('SURVEILLANCE: ACTIVE // ISS TRACKED', CX, H - 40, 22, PALE);
+        break;
+      }
+    }
+
+    texture.needsUpdate = true;
+    state.lastDraw = performance.now();
+    state.dirty = false;
+  }
+
+  updateCanvasTiles(nowMs) {
+    for (let i = 0; i < this.canvasTileState.length; i++) {
+      const state = this.canvasTileState[i];
+      if (!state) continue;
+      if (state.interval === 0) {
+        if (state.dirty) {
+          this.drawCanvasTile(i);
+        }
+      } else if (state.dirty || nowMs - state.lastDraw >= state.interval) {
+        this.drawCanvasTile(i);
+      }
+    }
+  }
+
+  markCanvasTileDirty(i) {
+    const state = this.canvasTileState[i];
+    if (state) {
+      state.dirty = true;
     }
   }
 
@@ -493,6 +987,12 @@ export class EncompassingCylinderHUD {
   }
 
   updateWeatherContent() {
+    if (this.canvasTiles) {
+      this.markCanvasTileDirty(3);
+      this.markCanvasTileDirty(6);
+      return;
+    }
+
     const g = this.dynamicNodes.weatherGroup;
     if (!g) return;
 
@@ -543,6 +1043,14 @@ export class EncompassingCylinderHUD {
     // 5) Make the outer cylinder spin separately from the camera around the map!
     this.rotationAngle += this.spinSpeed * deltaTime;
     this.group.rotation.y = this.rotationAngle;
+
+    this.currentIdleElapsedMs = idleElapsedMs;
+    this.currentIsIdle = !!isIdle;
+
+    if (this.canvasTiles) {
+      this.updateCanvasTiles(performance.now());
+      return;
+    }
 
     const now = new Date();
 

@@ -220,7 +220,8 @@ let polarGrid = createPolarGrid(currentConfig.radiusKm, currentConfig.radiusKm /
 scene.add(polarGrid);
 
 // Encompassing 45° Curved Cylinder Bar (100% Vector Edition, 4x taller, x2 higher)
-const cylinderHUD = new EncompassingCylinderHUD(scene, currentConfig);
+const canvasTiles = urlParams.get('tiles') === 'canvas';
+const cylinderHUD = new EncompassingCylinderHUD(scene, { ...currentConfig, canvasTiles });
 
 // Virtual Celestial Dome (Sun, Moon, LEO Satellites, 3D ISS Vector Model)
 const celestialManager = new CelestialDomeManager(scene, camera, renderer.domElement, currentConfig);
@@ -321,6 +322,7 @@ async function fetchTrafficFlow() {
     const res = await fetch(`${API_BASE}/api/traffic/flow`);
     if (res.ok) {
       const data = await res.json();
+      roadManager.setTrafficIncidents(data.raw_incidents || []);
       console.log("[Traffic Flow] Loaded traffic data from backend:", data);
     }
   } catch (e) {

@@ -1,5 +1,23 @@
 import * as THREE from 'three';
 
+const DEFAULT_TRAFFIC_MATCH_RADIUS_KM = 0.75;
+
+function extractLonLatPairs(coords, out) {
+  if (!Array.isArray(coords) || coords.length === 0) return;
+  if (
+    typeof coords[0] === 'number' &&
+    typeof coords[1] === 'number' &&
+    Number.isFinite(coords[0]) &&
+    Number.isFinite(coords[1])
+  ) {
+    out.push([coords[0], coords[1]]);
+    return;
+  }
+  for (let i = 0; i < coords.length; i++) {
+    extractLonLatPairs(coords[i], out);
+  }
+}
+
 /**
  * Manages 3D holographic road network, subterranean mountain tunnels,
  * fat traffic jam ribbons (3x width), and continuous transit routes
@@ -12,6 +30,7 @@ export class RoadNetworkManager {
       roadOpacity: 0.95,
       railwayColor: 0xffffff,
       railwayOpacity: 0.9,
+      trafficMatchRadiusKm: DEFAULT_TRAFFIC_MATCH_RADIUS_KM,
       ...config
     };
 
@@ -26,6 +45,7 @@ export class RoadNetworkManager {
     this.continuousRoutes = [];
     this.railwayPaths = [];
     this.tunnelSegments = [];
+    this.lastTrafficIncidents = [];
   }
 
   updateStyle(options = {}) {
@@ -235,6 +255,8 @@ export class RoadNetworkManager {
     // Build FAT Glowing Ribbons for Traffic Jams (3x to 4x width)
     this.buildFatTrafficRibbons(severeCongestionSegments, 0xff2244, 0.08, 'severe'); // Red, 4x
     this.buildFatTrafficRibbons(moderateCongestionSegments, 0xff8f00, 0.05, 'moderate'); // Orange, 2.5x
+
+    this.setTrafficIncidents([]);
   }
 
   buildFatTrafficRibbons(segments, colorHex, halfWidth, severity) {
@@ -242,6 +264,10 @@ export class RoadNetworkManager {
 
     const vertices = [];
     const normals = [];
+    const centers = segments.map(seg => ({
+      x: (seg.x1 + seg.x2) * 0.5,
+      z: (seg.z1 + seg.z2) * 0.5
+    }));
 
     segments.forEach(seg => {
       const dx = seg.x2 - seg.x1;
@@ -279,8 +305,87 @@ export class RoadNetworkManager {
     });
 
     const mesh = new THREE.Mesh(geo, mat);
-    mesh.userData = { isCongestion: true, severity };
+    mesh.userData = { isCongestion: true, severity, centers };
     this.congestionGroup.add(mesh);
+  }
+
+  setTrafficIncidents(incidents) {
+    this.lastTrafficIncidents = Array.isArray(incidents) ? incidents : [];
+
+    const R_EARTH_KM = 6371.0;
+    const rad = Math.PI / 180;
+    const lat0 = (this.config.centerLat || 32.6595) * rad;
+    const lon0 = (this.config.centerLon || 35.1090) * rad;
+    const matchRadiusKm = Number.isFinite(this.config.trafficMatchRadiusKm)
+      ? this.config.trafficMatchRadiusKm
+      : DEFAULT_TRAFFIC_MATCH_RADIUS_KM;
+
+    const severePoints = [];
+    const moderatePoints = [];
+
+    this.lastTrafficIncidents.forEach(incident => {
+      if (!incident || typeof incident !== 'object') return;
+      const geometry = incident.geometry;
+      if (!geometry || !geometry.coordinates) return;
+
+      const pairs = [];
+      if (geometry.type === 'Point') {
+        const coords = geometry.coordinates;
+        if (
+          Array.isArray(coords) &&
+          typeof coords[0] === 'number' &&
+          typeof coords[1] === 'number' &&
+          Number.isFinite(coords[0]) &&
+          Number.isFinite(coords[1])
+        ) {
+          pairs.push([coords[0], coords[1]]);
+        }
+      } else if (
+        geometry.type === 'LineString' ||
+        geometry.type === 'MultiLineString' ||
+        geometry.type === 'Polygon' ||
+        geometry.type === 'MultiPolygon' ||
+        geometry.type === 'MultiPoint'
+      ) {
+        extractLonLatPairs(geometry.coordinates, pairs);
+      } else {
+        extractLonLatPairs(geometry.coordinates, pairs);
+      }
+
+      if (pairs.length === 0) return;
+
+      const props = incident.properties || {};
+      const mag = props.magnitudeOfDelay;
+      const cat = props.iconCategory;
+      const isSevere =
+        (typeof mag === 'number' && Number.isFinite(mag) && mag >= 3) ||
+        cat === 6 ||
+        cat === 8;
+
+      const target = isSevere ? severePoints : moderatePoints;
+      pairs.forEach(([lon, lat]) => {
+        const latRad = lat * rad;
+        const lonRad = lon * rad;
+        const x = R_EARTH_KM * (lonRad - lon0) * Math.cos((latRad + lat0) * 0.5);
+        const z = -R_EARTH_KM * (latRad - lat0);
+        target.push({ x, z });
+      });
+    });
+
+    const hasPoints = severePoints.length > 0 || moderatePoints.length > 0;
+
+    this.congestionGroup.children.forEach(child => {
+      if (!child.userData || !child.userData.isCongestion) return;
+      if (!hasPoints) {
+        child.visible = false;
+        return;
+      }
+      const pool = child.userData.severity === 'severe' ? severePoints : moderatePoints;
+      const centers = child.userData.centers || [];
+      child.visible = pool.some(p =>
+        centers.some(c => Math.hypot(c.x - p.x, c.z - p.z) <= matchRadiusKm)
+      );
+    });
   }
 
   chainSegmentsIntoRoutes(routeGroups) {
@@ -515,7 +620,7 @@ export class RoadNetworkManager {
     const pulseFactor = 0.8 + 0.2 * Math.sin(time * 3);
 
     this.congestionGroup.children.forEach(child => {
-      if (child.userData.severity === 'severe') {
+      if (child.visible && child.userData.severity === 'severe') {
         child.material.opacity = pulseFactor;
       }
     });
