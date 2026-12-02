@@ -9,6 +9,8 @@ services:
       - RADIUS_KM=${RADIUS_KM:-25.0}
       - SETTINGS_FILE=/config/settings.json
       - TomTom_API_Key=${TomTom_API_Key:-}
+      - HERE_API_KEY=${HERE_API_KEY:-}
+      - TRAFFIC_PROVIDER=${TRAFFIC_PROVIDER:-here}
       - APP_VERSION=${APP_VERSION:-dev}
       - DECK_PUBLIC_HOST=${DECK_PUBLIC_HOST:-}
     volumes:

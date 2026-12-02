@@ -474,7 +474,7 @@ const telemetry = new TelemetryStream(
   (status) => {
     const pill = document.getElementById('status-pill');
     if (pill) {
-      pill.textContent = status === 'connected' ? 'TRAFFIC: TOMTOM + WS' : 'TRAFFIC: 5M CAPPED';
+      pill.textContent = status === 'connected' ? 'TRAFFIC: HERE + WS' : 'TRAFFIC: HERE (CACHE)';
       pill.style.borderColor = status === 'connected' ? '#00e5ff' : '#ff8f00';
       pill.style.color = status === 'connected' ? '#00e5ff' : '#ff8f00';
     }

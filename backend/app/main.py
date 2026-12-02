@@ -14,7 +14,7 @@ load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", "..", ".en
 load_dotenv()
 
 from app.config import settings
-from app.services import tomtom_usage
+from app.services import tomtom_usage, here_usage, here_traffic
 from app.services.dem_extractor import fetch_terrarium_tile
 from app.services.traffic_poller import fetch_tomtom_traffic, cached_traffic
 from app.services.iss_fetcher import get_iss_tle
@@ -35,7 +35,27 @@ active_connections = set()
 @app.on_event("startup")
 async def startup_event():
     # Initial traffic fetch
-    asyncio.create_task(periodic_traffic_poller())
+    if settings.HERE_API_KEY:
+        asyncio.create_task(periodic_here_poller())
+    else:
+        asyncio.create_task(periodic_traffic_poller())
+
+async def periodic_here_poller():
+    last_level = None
+    while True:
+        await here_traffic.fetch_flow()
+        level = here_traffic.cached_here.get("level", "idle")
+        if level in ("slow", "congested") and level != last_level:
+            await here_traffic.fetch_incidents(force=True)
+        else:
+            await here_traffic.fetch_incidents()
+        last_level = level
+        now = time.time()
+        due = min(
+            here_traffic.cached_here.get("next_refresh_at", now + 300),
+            here_traffic.cached_here.get("incident_next_refresh_at", now + 1800),
+        )
+        await asyncio.sleep(max(5, min(60, due - now)))
 
 async def periodic_traffic_poller():
     while True:
@@ -100,16 +120,25 @@ async def settings_qr(request: Request):
 
 @app.get("/api/health")
 async def health_check():
-    usage = tomtom_usage.snapshot()
-    return {
-        "status": "online",
-        "center": {
-            "lat": settings.CENTER_LAT,
-            "lon": settings.CENTER_LON,
-            "radius_km": settings.RADIUS_KM
-        },
-        "tomtom_configured": bool(settings.get_tomtom_key()),
-        "traffic": {
+    if settings.HERE_API_KEY:
+        usage = here_usage.snapshot()
+        traffic = {
+            "provider": "here",
+            "mode": here_traffic.cached_here.get("mode", "idle"),
+            "level": here_traffic.cached_here.get("level", "idle"),
+            "max_jam": here_traffic.cached_here.get("max_jam", 0),
+            "jams": here_traffic.cached_here.get("jams", 0),
+            "slow": here_traffic.cached_here.get("slow", 0),
+            "incidents": here_traffic.cached_here.get("incidents_count", 0),
+            "daily_requests": usage["count"],
+            "daily_cap": usage["daily_cap"],
+            "next_refresh_at": here_traffic.cached_here.get("next_refresh_at", 0),
+            "next_incident_refresh_at": here_traffic.cached_here.get("incident_next_refresh_at", 0),
+        }
+    else:
+        usage = tomtom_usage.snapshot()
+        traffic = {
+            "provider": "tomtom",
             "mode": cached_traffic.get("mode", "idle"),
             "incidents": cached_traffic.get("incidents_count", 0),
             "severe": cached_traffic.get("severe_count", 0),
@@ -118,7 +147,17 @@ async def health_check():
             "monthly_requests": usage["month_count"],
             "monthly_budget": usage["monthly_budget"],
             "next_refresh_at": cached_traffic.get("next_refresh_at", 0),
+        }
+    return {
+        "status": "online",
+        "center": {
+            "lat": settings.CENTER_LAT,
+            "lon": settings.CENTER_LON,
+            "radius_km": settings.RADIUS_KM
         },
+        "tomtom_configured": bool(settings.get_tomtom_key()),
+        "here_configured": bool(settings.HERE_API_KEY),
+        "traffic": traffic,
     }
 
 SETTINGS_DEFAULTS = {
@@ -265,6 +304,20 @@ async def get_elevation_grid():
 
 @app.get("/api/traffic/flow")
 async def get_traffic_flow(refresh: bool = Query(False)):
+    if settings.HERE_API_KEY:
+        if refresh:
+            await here_traffic.fetch_flow(force=True)
+            await here_traffic.fetch_incidents(force=True)
+        data = dict(here_traffic.cached_here)
+        data["flow"] = {
+            "level": here_traffic.cached_here.get("level", "idle"),
+            "max_jam": here_traffic.cached_here.get("max_jam", 0),
+            "jams": here_traffic.cached_here.get("jams", 0),
+            "slow": here_traffic.cached_here.get("slow", 0),
+        }
+        data["incidents"] = here_traffic.cached_here.get("raw_incidents", [])
+        data["corridors"] = cached_traffic.get("corridors", [])
+        return data
     return await fetch_tomtom_traffic(force=refresh)
 
 @app.get("/api/roads/tomtom")
