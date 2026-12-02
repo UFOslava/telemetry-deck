@@ -10,8 +10,16 @@ class Settings(BaseSettings):
     # Elevation exaggeration factor
     ELEVATION_SCALE: float = 2.0
     
-    # Polling intervals (seconds) - TomTom capped at 1/5min (300s)
-    TRAFFIC_POLL_INTERVAL: int = 300
+    # Polling intervals (seconds)
+    TRAFFIC_POLL_INTERVAL: int = 1800        # idle / low quota
+    TRAFFIC_MODERATE_INTERVAL: int = 600     # some incidents
+    TRAFFIC_ALERT_INTERVAL: int = 300        # severe/red incident
+    TRAFFIC_MANUAL_MIN_INTERVAL: int = 60    # min gap for ?refresh=1
+    TOMTOM_DAILY_BUDGET: int = 200           # all TomTom requests per UTC day
+    TOMTOM_BUDGET_LOW_PCT: float = 0.8
+    TOMTOM_USAGE_FILE: str = os.path.join(
+        os.path.dirname(__file__), "..", "..", "config", "tomtom_usage.json"
+    )
     TRANSIT_POLL_INTERVAL: int = 30
     WEATHER_POLL_INTERVAL: int = 600
 

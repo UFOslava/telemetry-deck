@@ -9,4 +9,5 @@ venv/
 *.tif
 contours.geojson
 *_cache.json
+config/tomtom_usage.json
 .DS_Store

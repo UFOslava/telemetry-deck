@@ -14,6 +14,7 @@ load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", "..", ".en
 load_dotenv()
 
 from app.config import settings
+from app.services import tomtom_usage
 from app.services.dem_extractor import fetch_terrarium_tile
 from app.services.traffic_poller import fetch_tomtom_traffic, cached_traffic
 from app.services.iss_fetcher import get_iss_tle
@@ -39,8 +40,8 @@ async def startup_event():
 async def periodic_traffic_poller():
     while True:
         await fetch_tomtom_traffic()
-        # Sleep for 5 minutes (300 seconds)
-        await asyncio.sleep(settings.TRAFFIC_POLL_INTERVAL)
+        delay = max(30, cached_traffic.get("next_refresh_at", 0) - time.time())
+        await asyncio.sleep(min(delay, 3600))
 
 @app.get("/api/version")
 async def version_check():
@@ -99,6 +100,7 @@ async def settings_qr(request: Request):
 
 @app.get("/api/health")
 async def health_check():
+    usage = tomtom_usage.snapshot()
     return {
         "status": "online",
         "center": {
@@ -106,7 +108,15 @@ async def health_check():
             "lon": settings.CENTER_LON,
             "radius_km": settings.RADIUS_KM
         },
-        "tomtom_configured": bool(settings.get_tomtom_key())
+        "tomtom_configured": bool(settings.get_tomtom_key()),
+        "traffic": {
+            "mode": cached_traffic.get("mode", "idle"),
+            "incidents": cached_traffic.get("incidents_count", 0),
+            "severe": cached_traffic.get("severe_count", 0),
+            "daily_requests": usage["count"],
+            "daily_budget": usage["budget"],
+            "next_refresh_at": cached_traffic.get("next_refresh_at", 0),
+        },
     }
 
 SETTINGS_DEFAULTS = {
@@ -148,29 +158,41 @@ async def search_tomtom(query: str = Query(..., min_length=1)):
     key = settings.get_tomtom_key()
     if not key:
         return {"results": [], "error": "TomTom API key not configured"}
+    usage = tomtom_usage.snapshot()
+    if usage["count"] >= usage["budget"]:
+        return {"results": [], "error": "TomTom daily budget exhausted"}
     url = f"https://api.tomtom.com/search/2/search/{query}.json"
     params = {"key": key, "limit": 5}
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
             resp = await client.get(url, params=params)
-            if resp.status_code == 200:
-                data = resp.json()
-                results = []
-                for r in data.get("results", []):
-                    pos = r.get("position", {})
-                    addr = r.get("address", {}).get("freeformAddress", "")
-                    poi = r.get("poi", {}).get("name", "")
-                    name = f"{poi} - {addr}" if poi and addr and poi not in addr else (poi or addr or "Location")
-                    results.append({
-                        "name": name,
-                        "lat": pos.get("lat"),
-                        "lon": pos.get("lon"),
-                        "type": r.get("type", "")
-                    })
-                return {"results": results}
     except Exception as e:
+        tomtom_usage.record_request(None)
         return {"results": [], "error": str(e)}
-    return {"results": []}
+
+    tomtom_usage.record_request(resp.status_code)
+    if resp.status_code == 200:
+        try:
+            data = resp.json()
+            results = []
+            for r in data.get("results", []):
+                pos = r.get("position", {})
+                addr = r.get("address", {}).get("freeformAddress", "")
+                poi = r.get("poi", {}).get("name", "")
+                name = f"{poi} - {addr}" if poi and addr and poi not in addr else (poi or addr or "Location")
+                results.append({
+                    "name": name,
+                    "lat": pos.get("lat"),
+                    "lon": pos.get("lon"),
+                    "type": r.get("type", "")
+                })
+            return {"results": results}
+        except Exception as e:
+            return {"results": [], "error": str(e)}
+    if resp.status_code == 403 and "insufficientfunds" in (resp.text or "").lower():
+        tomtom_usage.set_blocked(3600)
+        return {"results": [], "error": "TomTom InsufficientFunds"}
+    return {"results": [], "error": f"TomTom HTTP {resp.status_code}"}
 
 
 from fastapi.responses import HTMLResponse
@@ -238,8 +260,8 @@ async def get_elevation_grid():
     }
 
 @app.get("/api/traffic/flow")
-async def get_traffic_flow():
-    return await fetch_tomtom_traffic()
+async def get_traffic_flow(refresh: bool = Query(False)):
+    return await fetch_tomtom_traffic(force=refresh)
 
 @app.get("/api/roads/tomtom")
 async def get_tomtom_roads():
