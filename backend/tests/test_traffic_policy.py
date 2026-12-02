@@ -4,6 +4,21 @@ from unittest.mock import patch
 from app.services.traffic_poller import choose_interval, classify_incidents
 
 
+def _snap(day_count=0, month_count=0, monthly_budget=2500, daily_cap=80, low=False):
+    return {
+        "date": "2026-12-02",
+        "day_count": day_count,
+        "month": "2026-12",
+        "month_count": month_count,
+        "monthly_budget": monthly_budget,
+        "daily_cap": daily_cap,
+        "remaining_month": max(0, monthly_budget - month_count),
+        "low": low or month_count >= monthly_budget * 0.8,
+        "blocked_until": 0.0,
+        "last_status": 200,
+    }
+
+
 class TestTrafficPolicy(unittest.TestCase):
     def test_classify_incidents_empty(self):
         self.assertEqual(classify_incidents([]), (0, 0))
@@ -44,46 +59,28 @@ class TestTrafficPolicy(unittest.TestCase):
 
     @patch("app.services.traffic_poller.tomtom_usage.snapshot")
     def test_choose_interval_normal_quota(self, mock_snapshot):
-        mock_snapshot.return_value = {
-            "date": "2026-12-02",
-            "count": 10,
-            "budget": 200,
-            "remaining": 190,
-            "low": False,
-            "blocked_until": 0.0,
-            "last_status": 200,
-        }
+        mock_snapshot.return_value = _snap(day_count=10, month_count=100)
         self.assertEqual(choose_interval(0, 0), 1800)
         self.assertEqual(choose_interval(0, 1), 600)
         self.assertEqual(choose_interval(1, 1), 300)
 
     @patch("app.services.traffic_poller.tomtom_usage.snapshot")
-    def test_choose_interval_low_quota(self, mock_snapshot):
-        mock_snapshot.return_value = {
-            "date": "2026-12-02",
-            "count": 160,
-            "budget": 200,
-            "remaining": 40,
-            "low": True,
-            "blocked_until": 0.0,
-            "last_status": 200,
-        }
+    def test_choose_interval_low_monthly_quota(self, mock_snapshot):
+        mock_snapshot.return_value = _snap(day_count=10, month_count=2000)
         self.assertEqual(choose_interval(0, 0), 1800)
         self.assertEqual(choose_interval(0, 1), 1800)
         self.assertEqual(choose_interval(1, 1), 1800)
 
     @patch("app.services.traffic_poller.tomtom_usage.snapshot")
-    def test_choose_interval_exhausted_quota(self, mock_snapshot):
-        mock_snapshot.return_value = {
-            "date": "2026-12-02",
-            "count": 200,
-            "budget": 200,
-            "remaining": 0,
-            "low": True,
-            "blocked_until": 0.0,
-            "last_status": 200,
-        }
+    def test_choose_interval_month_exhausted(self, mock_snapshot):
+        mock_snapshot.return_value = _snap(day_count=10, month_count=2500)
         self.assertEqual(choose_interval(2, 5), 1800)
+
+    @patch("app.services.traffic_poller.tomtom_usage.snapshot")
+    def test_choose_interval_daily_cap(self, mock_snapshot):
+        mock_snapshot.return_value = _snap(day_count=80, month_count=100)
+        self.assertEqual(choose_interval(0, 0), 1800)
+        self.assertEqual(choose_interval(1, 1), 1800)
 
 
 if __name__ == "__main__":

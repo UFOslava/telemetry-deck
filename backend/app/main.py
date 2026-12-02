@@ -113,8 +113,10 @@ async def health_check():
             "mode": cached_traffic.get("mode", "idle"),
             "incidents": cached_traffic.get("incidents_count", 0),
             "severe": cached_traffic.get("severe_count", 0),
-            "daily_requests": usage["count"],
-            "daily_budget": usage["budget"],
+            "daily_requests": usage["day_count"],
+            "daily_cap": usage["daily_cap"],
+            "monthly_requests": usage["month_count"],
+            "monthly_budget": usage["monthly_budget"],
             "next_refresh_at": cached_traffic.get("next_refresh_at", 0),
         },
     }
@@ -159,8 +161,10 @@ async def search_tomtom(query: str = Query(..., min_length=1)):
     if not key:
         return {"results": [], "error": "TomTom API key not configured"}
     usage = tomtom_usage.snapshot()
-    if usage["count"] >= usage["budget"]:
-        return {"results": [], "error": "TomTom daily budget exhausted"}
+    if usage["month_count"] >= usage["monthly_budget"]:
+        return {"results": [], "error": "TomTom monthly budget exhausted"}
+    if usage["day_count"] >= usage["daily_cap"]:
+        return {"results": [], "error": "TomTom daily request cap reached"}
     url = f"https://api.tomtom.com/search/2/search/{query}.json"
     params = {"key": key, "limit": 5}
     try:

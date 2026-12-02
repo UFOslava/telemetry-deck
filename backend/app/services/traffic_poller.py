@@ -90,13 +90,17 @@ def classify_incidents(incidents) -> tuple[int, int]:
 def choose_interval(severe_count: int, total_count: int) -> int:
     """Select the next polling interval in seconds based on severity and quota."""
     usage = tomtom_usage.snapshot()
-    budget = usage.get("budget", settings.TOMTOM_DAILY_BUDGET)
-    count = usage.get("count", 0)
-    low = bool(usage.get("low")) or count >= budget * settings.TOMTOM_BUDGET_LOW_PCT
+    month_count = usage.get("month_count", 0)
+    monthly_budget = usage.get("monthly_budget", settings.TOMTOM_MONTHLY_BUDGET)
+    day_count = usage.get("day_count", 0)
+    daily_cap = usage.get("daily_cap", settings.TOMTOM_DAILY_CAP)
+    low = bool(usage.get("low")) or month_count >= monthly_budget * settings.TOMTOM_BUDGET_LOW_PCT
 
-    if count >= budget:
+    if month_count >= monthly_budget:
         return settings.TRAFFIC_POLL_INTERVAL
     if low:
+        return settings.TRAFFIC_POLL_INTERVAL
+    if day_count >= daily_cap:
         return settings.TRAFFIC_POLL_INTERVAL
     if severe_count > 0:
         return settings.TRAFFIC_ALERT_INTERVAL
@@ -112,6 +116,14 @@ def next_utc_midnight() -> float:
         hour=0, minute=0, second=0, microsecond=0
     )
     return tomorrow.timestamp()
+
+
+def next_utc_month_start() -> float:
+    """Return epoch seconds for the first day of the next UTC month, 00:00 UTC."""
+    now_dt = datetime.now(timezone.utc)
+    year = now_dt.year + (1 if now_dt.month == 12 else 0)
+    month = 1 if now_dt.month == 12 else now_dt.month + 1
+    return datetime(year, month, 1, tzinfo=timezone.utc).timestamp()
 
 
 async def fetch_tomtom_traffic(force: bool = False):
@@ -140,8 +152,14 @@ async def fetch_tomtom_traffic(force: bool = False):
         cached_traffic["usage"] = usage
         return cached_traffic
 
-    if usage["count"] >= usage["budget"]:
+    if usage["month_count"] >= usage["monthly_budget"]:
         cached_traffic["mode"] = "quota"
+        cached_traffic["next_refresh_at"] = next_utc_month_start()
+        cached_traffic["usage"] = usage
+        return cached_traffic
+
+    if usage["day_count"] >= usage["daily_cap"]:
+        cached_traffic["mode"] = "daily-cap"
         cached_traffic["next_refresh_at"] = next_utc_midnight()
         cached_traffic["usage"] = usage
         return cached_traffic
@@ -172,7 +190,7 @@ async def fetch_tomtom_traffic(force: bool = False):
             f"incidents={cached_traffic['incidents_count']} "
             f"severe={cached_traffic['severe_count']} "
             f"interval={interval}s "
-            f"usage={usage['count']}/{usage['budget']}"
+            f"usage={usage['day_count']}/{usage['daily_cap']}d {usage['month_count']}/{usage['monthly_budget']}m"
         )
         return cached_traffic
 
@@ -223,6 +241,6 @@ async def fetch_tomtom_traffic(force: bool = False):
         f"incidents={cached_traffic['incidents_count']} "
         f"severe={cached_traffic['severe_count']} "
         f"interval={interval}s "
-        f"usage={u['count']}/{u['budget']}"
+        f"usage={u['day_count']}/{u['daily_cap']}d {u['month_count']}/{u['monthly_budget']}m"
     )
     return cached_traffic
