@@ -40,17 +40,17 @@ export class EncompassingCylinderHUD {
     this.group = new THREE.Group();
     this.scene.add(this.group);
 
-    // Weather state
+    // Weather state (populated from /api/weather; never fabricate fake temperatures)
     this.weatherData = {
       location: 'Yokneam Illit / Carmel Ridge',
-      temperature: 24,
-      temp_min: 16,
-      temp_max: 28,
-      condition: 'CLEAR SKY',
-      icon: 'sunny',
-      humidity: 48,
-      wind_kmh: 14,
-      wind_dir: 'NW',
+      temperature: null,
+      temp_min: null,
+      temp_max: null,
+      condition: 'LOADING',
+      icon: 'cloudy',
+      humidity: null,
+      wind_kmh: null,
+      wind_dir: null,
       timezone: 'Asia/Jerusalem'
     };
     this.fetchWeather();
@@ -71,9 +71,18 @@ export class EncompassingCylinderHUD {
       if (res.ok) {
         this.weatherData = await res.json();
         this.updateWeatherContent();
+        return;
       }
     } catch (e) {
-      // Keep cached weather data
+      // Keep cached weather data if we already received a valid payload
+    }
+    if (this.weatherData.temperature === null && this.weatherData.condition === 'LOADING') {
+      this.weatherData = {
+        ...this.weatherData,
+        condition: 'WEATHER UNAVAILABLE',
+        icon: 'cloudy'
+      };
+      this.updateWeatherContent();
     }
   }
 
@@ -228,8 +237,12 @@ export class EncompassingCylinderHUD {
         this.dynamicNodes.weatherGroup.position.set(0, yMid, R_inner);
         segGroup.add(this.dynamicNodes.weatherGroup);
 
+        this.dynamicNodes.weatherFooterGroup = new THREE.Group();
+        this.dynamicNodes.weatherFooterGroup.rotation.y = Math.PI;
+        this.dynamicNodes.weatherFooterGroup.position.set(0, yFtr, R_inner);
+        segGroup.add(this.dynamicNodes.weatherFooterGroup);
+
         this.updateWeatherContent();
-        addText('YOKNEAM // HUM: 48%  WIND: 14 KM/H NW', yFtr, 0.16, 0x70d8ff);
         break;
       }
 
@@ -274,10 +287,53 @@ export class EncompassingCylinderHUD {
     }
   }
 
+  createVectorLineSegments(pts, color, opacity = 0.95) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    const mat = new THREE.LineBasicMaterial({
+      color,
+      transparent: true,
+      opacity,
+      blending: THREE.AdditiveBlending
+    });
+    return new THREE.LineSegments(geo, mat);
+  }
+
+  createCloudLinePoints(offsetX = 0, offsetY = 0, scale = 1.0) {
+    const outline = [
+      [-0.45, -0.18],
+      [0.45, -0.18],
+      [0.55, -0.14],
+      [0.60, -0.04],
+      [0.56, 0.08],
+      [0.45, 0.14],
+      [0.32, 0.14],
+      [0.26, 0.28],
+      [0.12, 0.38],
+      [-0.05, 0.40],
+      [-0.20, 0.32],
+      [-0.28, 0.18],
+      [-0.42, 0.18],
+      [-0.54, 0.10],
+      [-0.58, -0.02],
+      [-0.54, -0.13]
+    ];
+    const pts = [];
+    for (let i = 0; i < outline.length; i++) {
+      const a = outline[i];
+      const b = outline[(i + 1) % outline.length];
+      pts.push(
+        offsetX + a[0] * scale, offsetY + a[1] * scale, 0,
+        offsetX + b[0] * scale, offsetY + b[1] * scale, 0
+      );
+    }
+    return pts;
+  }
+
   // 3D Vector SVG Sun Icon in 3D lines
-  create3DVectorSunIcon() {
+  create3DVectorSunIcon(scale = 1.0, offsetX = 0, offsetY = 0) {
     const group = new THREE.Group();
-    const radius = 0.35;
+    const radius = 0.35 * scale;
     const pts = [];
     const segs = 24;
 
@@ -286,8 +342,8 @@ export class EncompassingCylinderHUD {
       const a1 = (i / segs) * Math.PI * 2;
       const a2 = ((i + 1) / segs) * Math.PI * 2;
       pts.push(
-        Math.cos(a1) * radius, Math.sin(a1) * radius, 0,
-        Math.cos(a2) * radius, Math.sin(a2) * radius, 0
+        offsetX + Math.cos(a1) * radius, offsetY + Math.sin(a1) * radius, 0,
+        offsetX + Math.cos(a2) * radius, offsetY + Math.sin(a2) * radius, 0
       );
     }
 
@@ -297,43 +353,164 @@ export class EncompassingCylinderHUD {
     for (let r = 0; r < 8; r++) {
       const a = (r / 8) * Math.PI * 2;
       pts.push(
-        Math.cos(a) * rIn, Math.sin(a) * rIn, 0,
-        Math.cos(a) * rOut, Math.sin(a) * rOut, 0
+        offsetX + Math.cos(a) * rIn, offsetY + Math.sin(a) * rIn, 0,
+        offsetX + Math.cos(a) * rOut, offsetY + Math.sin(a) * rOut, 0
       );
     }
 
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-    const mat = new THREE.LineBasicMaterial({
-      color: 0xffe600,
-      transparent: true,
-      opacity: 0.95,
-      blending: THREE.AdditiveBlending
-    });
-    group.add(new THREE.LineSegments(geo, mat));
+    group.add(this.createVectorLineSegments(pts, 0xffe600));
     return group;
+  }
+
+  create3DVectorPartlyCloudyIcon() {
+    const group = new THREE.Group();
+    group.add(this.create3DVectorSunIcon(0.58, 0.28, 0.24));
+    const cloudPts = this.createCloudLinePoints(-0.10, -0.10, 0.85);
+    group.add(this.createVectorLineSegments(cloudPts, 0x70d8ff));
+    return group;
+  }
+
+  create3DVectorCloudIcon() {
+    const group = new THREE.Group();
+    const backCloud = this.createCloudLinePoints(0.18, 0.16, 0.65);
+    group.add(this.createVectorLineSegments(backCloud, 0x00e5ff, 0.6));
+    const frontCloud = this.createCloudLinePoints(-0.06, -0.06, 0.92);
+    group.add(this.createVectorLineSegments(frontCloud, 0x70d8ff, 0.95));
+    return group;
+  }
+
+  create3DVectorFogIcon() {
+    const group = new THREE.Group();
+    const cloudPts = this.createCloudLinePoints(0, 0.18, 0.78);
+    group.add(this.createVectorLineSegments(cloudPts, 0x70d8ff, 0.85));
+
+    const fogPts = [
+      -0.52, -0.14, 0,  0.10, -0.14, 0,
+       0.24, -0.14, 0,  0.54, -0.14, 0,
+      -0.44, -0.29, 0,  0.46, -0.29, 0,
+      -0.54, -0.44, 0, -0.06, -0.44, 0,
+       0.08, -0.44, 0,  0.48, -0.44, 0
+    ];
+    group.add(this.createVectorLineSegments(fogPts, 0x9fe8ff, 0.9));
+    return group;
+  }
+
+  create3DVectorRainIcon(heavy = true) {
+    const group = new THREE.Group();
+    const cloudPts = this.createCloudLinePoints(0, 0.18, 0.85);
+    group.add(this.createVectorLineSegments(cloudPts, 0x70d8ff));
+
+    const dropPts = [];
+    const xs = [-0.30, -0.10, 0.10, 0.30];
+    const lenY = heavy ? 0.30 : 0.16;
+    const dx = heavy ? -0.10 : -0.05;
+    xs.forEach((x, idx) => {
+      const yTop = -0.08 - (idx % 2) * 0.08;
+      dropPts.push(x, yTop, 0, x + dx, yTop - lenY, 0);
+    });
+    group.add(this.createVectorLineSegments(dropPts, 0x00e5ff));
+    return group;
+  }
+
+  create3DVectorSnowIcon() {
+    const group = new THREE.Group();
+    const cloudPts = this.createCloudLinePoints(0, 0.20, 0.82);
+    group.add(this.createVectorLineSegments(cloudPts, 0x70d8ff));
+
+    const flakePts = [];
+    const centers = [
+      [-0.28, -0.22],
+      [0.0, -0.34],
+      [0.28, -0.22]
+    ];
+    const r = 0.10;
+    const diag = r * 0.72;
+    centers.forEach(([cx, cy]) => {
+      flakePts.push(
+        cx - r, cy, 0, cx + r, cy, 0,
+        cx, cy - r, 0, cx, cy + r, 0,
+        cx - diag, cy - diag, 0, cx + diag, cy + diag, 0,
+        cx - diag, cy + diag, 0, cx + diag, cy - diag, 0
+      );
+    });
+    group.add(this.createVectorLineSegments(flakePts, 0xe0f7fa));
+    return group;
+  }
+
+  create3DVectorStormIcon() {
+    const group = new THREE.Group();
+    const cloudPts = this.createCloudLinePoints(0, 0.20, 0.85);
+    group.add(this.createVectorLineSegments(cloudPts, 0x70d8ff));
+
+    // Lightning bolt zigzag
+    const boltPts = [
+       0.06, -0.02, 0,  -0.10, -0.24, 0,
+      -0.10, -0.24, 0,   0.04, -0.24, 0,
+       0.04, -0.24, 0,  -0.08, -0.50, 0
+    ];
+    group.add(this.createVectorLineSegments(boltPts, 0xffe600));
+
+    // Side rain streaks
+    const rainPts = [
+      -0.34, -0.10, 0, -0.42, -0.34, 0,
+       0.32, -0.10, 0,  0.24, -0.34, 0
+    ];
+    group.add(this.createVectorLineSegments(rainPts, 0x00e5ff, 0.85));
+    return group;
+  }
+
+  createWeatherIcon(iconType) {
+    switch (iconType) {
+      case 'sunny':
+        return this.create3DVectorSunIcon();
+      case 'partly':
+        return this.create3DVectorPartlyCloudyIcon();
+      case 'fog':
+        return this.create3DVectorFogIcon();
+      case 'drizzle':
+        return this.create3DVectorRainIcon(false);
+      case 'rain':
+        return this.create3DVectorRainIcon(true);
+      case 'snow':
+        return this.create3DVectorSnowIcon();
+      case 'storm':
+        return this.create3DVectorStormIcon();
+      case 'cloudy':
+      default:
+        return this.create3DVectorCloudIcon();
+    }
+  }
+
+  clearGroup(group) {
+    if (!group) return;
+    while (group.children.length > 0) {
+      const obj = group.children.pop();
+      obj.traverse?.((child) => {
+        if (child.geometry) child.geometry.dispose();
+        if (child.material) child.material.dispose();
+      });
+    }
   }
 
   updateWeatherContent() {
     const g = this.dynamicNodes.weatherGroup;
     if (!g) return;
 
-    // Clear old weather items
-    while (g.children.length > 0) {
-      const obj = g.children.pop();
-      if (obj.geometry) obj.geometry.dispose();
-      if (obj.material) obj.material.dispose();
-    }
+    this.clearGroup(g);
 
-    // Add 3D vector SVG sun icon on the left
-    const sunIcon = this.create3DVectorSunIcon();
-    sunIcon.position.set(-1.8, 0.15, 0);
-    g.add(sunIcon);
+    const w = this.weatherData || {};
+    const fmtVal = (v) => (v !== null && v !== undefined && !Number.isNaN(v) ? `${v}` : '--');
 
-    // Weather temp & range
-    const t = this.weatherData.temperature || 24;
-    const tMin = this.weatherData.temp_min || 16;
-    const tMax = this.weatherData.temp_max || 28;
+    // Add 3D vector weather icon on the left matching weatherData.icon
+    const weatherIcon = this.createWeatherIcon(w.icon);
+    weatherIcon.position.set(-1.8, 0.15, 0);
+    g.add(weatherIcon);
+
+    // Weather temp, range & condition
+    const t = fmtVal(w.temperature);
+    const tMin = fmtVal(w.temp_min);
+    const tMax = fmtVal(w.temp_max);
+    const cond = (w.condition || '--').toUpperCase();
 
     const mainText = createHUDText(`TEMP: ${t} C`, { size: 0.40, color: 0xffe600, align: 'left' });
     mainText.position.set(-0.8, 0.25, 0);
@@ -342,6 +519,24 @@ export class EncompassingCylinderHUD {
     const rangeText = createHUDText(`RANGE: ${tMin} C - ${tMax} C`, { size: 0.24, color: 0x00e5ff, align: 'left' });
     rangeText.position.set(-0.8, -0.25, 0);
     g.add(rangeText);
+
+    const condText = createHUDText(`COND: ${cond}`, { size: 0.18, color: 0x70d8ff, align: 'left' });
+    condText.position.set(-0.8, -0.52, 0);
+    g.add(condText);
+
+    // Update footer with real humidity & wind
+    const footer = this.dynamicNodes.weatherFooterGroup;
+    if (footer) {
+      this.clearGroup(footer);
+      const hum = fmtVal(w.humidity);
+      const wind = fmtVal(w.wind_kmh);
+      const windDir = w.wind_dir ? `${w.wind_dir}`.toUpperCase() : '--';
+      const footerText = createHUDText(
+        `YOKNEAM // HUM: ${hum}%  WIND: ${wind} KM/H ${windDir}`,
+        { size: 0.16, color: 0x70d8ff, align: 'center', opacity: 0.95 }
+      );
+      footer.add(footerText);
+    }
   }
 
   animate(deltaTime, idleElapsedMs, isIdle) {

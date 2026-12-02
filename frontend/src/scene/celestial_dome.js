@@ -227,6 +227,101 @@ export class CelestialDomeManager {
     this.group.add(this.issPathLine);
   }
 
+  interpolateAzimuth(azmPrev, azmCurr, f) {
+    const twoPi = Math.PI * 2;
+    const delta = (((azmCurr - azmPrev) % twoPi) + Math.PI * 3) % twoPi - Math.PI;
+    return azmPrev + delta * f;
+  }
+
+  writeClippedPath(pathLine, samples, focusIndex = Math.floor(this.pathSegmentCount / 2)) {
+    const pos = pathLine.geometry.attributes.position.array;
+    const N = this.pathSegmentCount;
+    const R = this.domeRadius;
+
+    const writePoint = (idx, altRad, azmRad) => {
+      const cosAlt = Math.cos(altRad);
+      pos[idx * 3] = R * cosAlt * Math.sin(azmRad);
+      pos[idx * 3 + 1] = R * Math.sin(altRad);
+      pos[idx * 3 + 2] = -R * cosAlt * Math.cos(azmRad);
+    };
+
+    const crossingAzimuth = (prevSample, currSample) => {
+      if (!prevSample) return currSample.azm;
+      if (!currSample) return prevSample.azm;
+      const denom = prevSample.alt - currSample.alt;
+      if (Math.abs(denom) < 1e-12) return prevSample.azm;
+      const f = Math.max(0, Math.min(1, prevSample.alt / denom));
+      return this.interpolateAzimuth(prevSample.azm, currSample.azm, f);
+    };
+
+    // Collect contiguous above-horizon intervals (alt >= 0)
+    const intervals = [];
+    let inArc = false;
+    let arcStart = 0;
+    for (let i = 0; i <= N; i++) {
+      const s = samples[i];
+      const above = Boolean(s && s.alt >= 0);
+      if (above && !inArc) {
+        inArc = true;
+        arcStart = i;
+      } else if (!above && inArc) {
+        intervals.push([arcStart, i - 1]);
+        inArc = false;
+      }
+    }
+    if (inArc) {
+      intervals.push([arcStart, N]);
+    }
+
+    // Entire path is below the horizon: collapse to a single degenerate horizon point
+    if (intervals.length === 0) {
+      const fallbackSample = samples.find(Boolean);
+      const fallbackAzm = fallbackSample ? fallbackSample.azm : 0;
+      for (let i = 0; i <= N; i++) {
+        writePoint(i, 0, fallbackAzm);
+      }
+      pathLine.geometry.attributes.position.needsUpdate = true;
+      return;
+    }
+
+    // Pick the active interval containing focusIndex, or nearest to it
+    let chosen = intervals[0];
+    let bestDist = Infinity;
+    for (const interval of intervals) {
+      const [s, e] = interval;
+      const dist = focusIndex < s ? s - focusIndex : (focusIndex > e ? focusIndex - e : 0);
+      if (dist < bestDist) {
+        bestDist = dist;
+        chosen = interval;
+      }
+    }
+
+    const [startIdx, endIdx] = chosen;
+
+    // Leading below-horizon vertices collapse onto the upward horizon crossing
+    if (startIdx > 0) {
+      const riseAzm = crossingAzimuth(samples[startIdx - 1], samples[startIdx]);
+      for (let i = 0; i < startIdx; i++) {
+        writePoint(i, 0, riseAzm);
+      }
+    }
+
+    // Keep true above-horizon positions
+    for (let i = startIdx; i <= endIdx; i++) {
+      writePoint(i, samples[i].alt, samples[i].azm);
+    }
+
+    // Trailing below-horizon vertices collapse onto the downward horizon crossing
+    if (endIdx < N) {
+      const setAzm = crossingAzimuth(samples[endIdx], samples[endIdx + 1]);
+      for (let i = endIdx + 1; i <= N; i++) {
+        writePoint(i, 0, setAzm);
+      }
+    }
+
+    pathLine.geometry.attributes.position.needsUpdate = true;
+  }
+
   recalculateSunPath(date) {
     if (!this.sunPathLine) return;
     const deg2rad = Math.PI / 180;
@@ -234,28 +329,22 @@ export class CelestialDomeManager {
     let t0 = times.sunrise ? times.sunrise.getTime() : (date.getTime() - 6 * 3600 * 1000);
     let t1 = times.sunset ? times.sunset.getTime() : (date.getTime() + 6 * 3600 * 1000);
 
-    // Expand by 20 minutes to reach clean 0° horizon intersection
+    // Expand by 20 minutes to ensure clean 0° horizon crossings
     t0 -= 20 * 60 * 1000;
     t1 += 20 * 60 * 1000;
 
     const N = this.pathSegmentCount;
-    const pos = this.sunPathLine.geometry.attributes.position.array;
+    const samples = new Array(N + 1);
 
     for (let i = 0; i <= N; i++) {
       const t = new Date(t0 + (t1 - t0) * (i / N));
       const p = getPosition(t, this.observerLat, this.observerLon);
-      const altRad = Math.max(0.001, p.altitude * deg2rad);
-      const azmRad = p.azimuth * deg2rad;
-
-      const x = this.domeRadius * Math.cos(altRad) * Math.sin(azmRad);
-      const y = this.domeRadius * Math.sin(altRad);
-      const z = -this.domeRadius * Math.cos(altRad) * Math.cos(azmRad);
-
-      pos[i * 3] = x;
-      pos[i * 3 + 1] = y;
-      pos[i * 3 + 2] = z;
+      samples[i] = {
+        alt: p.altitude * deg2rad,
+        azm: p.azimuth * deg2rad
+      };
     }
-    this.sunPathLine.geometry.attributes.position.needsUpdate = true;
+    this.writeClippedPath(this.sunPathLine, samples);
   }
 
   recalculateMoonPath(date) {
@@ -266,23 +355,17 @@ export class CelestialDomeManager {
     const t1 = nowMs + 12 * 3600 * 1000;
 
     const N = this.pathSegmentCount;
-    const pos = this.moonPathLine.geometry.attributes.position.array;
+    const samples = new Array(N + 1);
 
     for (let i = 0; i <= N; i++) {
       const t = new Date(t0 + (t1 - t0) * (i / N));
       const p = getMoonPosition(t, this.observerLat, this.observerLon);
-      const altRad = Math.max(0.001, p.altitude * deg2rad);
-      const azmRad = p.azimuth * deg2rad;
-
-      const x = this.domeRadius * Math.cos(altRad) * Math.sin(azmRad);
-      const y = this.domeRadius * Math.sin(altRad);
-      const z = -this.domeRadius * Math.cos(altRad) * Math.cos(azmRad);
-
-      pos[i * 3] = x;
-      pos[i * 3 + 1] = y;
-      pos[i * 3 + 2] = z;
+      samples[i] = {
+        alt: p.altitude * deg2rad,
+        azm: p.azimuth * deg2rad
+      };
     }
-    this.moonPathLine.geometry.attributes.position.needsUpdate = true;
+    this.writeClippedPath(this.moonPathLine, samples);
   }
 
   getISSLookAngles(date) {
@@ -361,27 +444,16 @@ export class CelestialDomeManager {
     this.passDurationSec = Math.max(300, (pass.end.getTime() - pass.start.getTime()) / 1000);
 
     const N = this.pathSegmentCount;
-    const pos = this.issPathLine.geometry.attributes.position.array;
+    const samples = new Array(N + 1);
     const t0 = pass.start.getTime();
     const t1 = pass.end.getTime();
 
     for (let i = 0; i <= N; i++) {
       const t = new Date(t0 + (t1 - t0) * (i / N));
       const res = this.getISSLookAngles(t);
-      if (res) {
-        const altRad = Math.max(0.001, res.elevationRad);
-        const azmRad = res.azimuthRad;
-
-        const x = this.domeRadius * Math.cos(altRad) * Math.sin(azmRad);
-        const y = this.domeRadius * Math.sin(altRad);
-        const z = -this.domeRadius * Math.cos(altRad) * Math.cos(azmRad);
-
-        pos[i * 3] = x;
-        pos[i * 3 + 1] = y;
-        pos[i * 3 + 2] = z;
-      }
+      samples[i] = res ? { alt: res.elevationRad, azm: res.azimuthRad } : null;
     }
-    this.issPathLine.geometry.attributes.position.needsUpdate = true;
+    this.writeClippedPath(this.issPathLine, samples);
   }
 
   initSatellites() {

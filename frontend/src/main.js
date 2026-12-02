@@ -80,10 +80,37 @@ const requestedAaMode = ['none', 'fxaa', 'msaa'].includes(aaParam)
 // ?bloom=0 removes the UnrealBloomPass entirely (whole extra render-target chain).
 const bloomEnabled = urlParams.get('bloom') !== '0';
 
+// Potato mode: kills bloom + postprocessing chain and drops pixel ratio to 1.
+// Initialized from URL ?potato=1 (or ?potato=0) and persisted in localStorage.
+const POTATO_STORAGE_KEY = 'telemetry-deck-potato';
+function readStoredPotatoMode() {
+  try {
+    return window.localStorage.getItem(POTATO_STORAGE_KEY) === '1';
+  } catch (e) {
+    return false;
+  }
+}
+function writeStoredPotatoMode(enabled) {
+  try {
+    window.localStorage.setItem(POTATO_STORAGE_KEY, enabled ? '1' : '0');
+  } catch (e) {
+    // Ignore restricted storage environments
+  }
+}
+const potatoParam = urlParams.get('potato');
+let potatoMode = potatoParam === '1'
+  ? true
+  : (potatoParam === '0' ? false : readStoredPotatoMode());
+if (potatoParam === '1' || potatoParam === '0') {
+  writeStoredPotatoMode(potatoMode);
+}
+
 // Renderer setup
+const defaultPixelRatio = Math.min(window.devicePixelRatio, 2) * renderScale;
+let savedPixelRatio = defaultPixelRatio;
 const renderer = new THREE.WebGLRenderer({ antialias: requestedAaMode !== 'none', alpha: true });
 renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2) * renderScale);
+renderer.setPixelRatio(potatoMode ? 1 : defaultPixelRatio);
 renderer.toneMapping = THREE.ReinhardToneMapping;
 container.appendChild(renderer.domElement);
 
@@ -104,17 +131,23 @@ if (urlParams.get('stats') === '1') {
   statsEl.style.cssText = 'position:fixed;top:8px;left:8px;z-index:2147483647;font:600 14px/1.35 monospace;color:#00e5ff;background:rgba(0,10,20,.78);border:1px solid #00e5ff;padding:6px 8px;pointer-events:none;white-space:pre;text-shadow:0 0 6px #00e5ff';
   document.body.appendChild(statsEl);
 }
+function renderStatsText(fps) {
+  if (!statsEl) return;
+  const gl = renderer.getContext();
+  const effectiveBloom = !potatoMode && bloomEnabled;
+  statsEl.textContent = `FPS ${fps.toFixed(1)}\n${glRendererName}\nBUFFER ${gl.drawingBufferWidth}x${gl.drawingBufferHeight} | scale ${renderScale} | aa ${requestedAaMode} | bloom ${effectiveBloom ? 'on' : 'off'} | potato ${potatoMode ? 'on' : 'off'}`;
+}
+let lastMeasuredFps = 0;
 function updateStats() {
   if (!statsEl) return;
   statsFrames += 1;
   const now = performance.now();
   const elapsed = now - statsLast;
   if (elapsed >= 1000) {
-    const fps = (statsFrames * 1000) / elapsed;
+    lastMeasuredFps = (statsFrames * 1000) / elapsed;
     statsFrames = 0;
     statsLast = now;
-    const gl = renderer.getContext();
-    statsEl.textContent = `FPS ${fps.toFixed(1)}\n${glRendererName}\nBUFFER ${gl.drawingBufferWidth}x${gl.drawingBufferHeight} | scale ${renderScale} | aa ${requestedAaMode} | bloom ${bloomEnabled ? 'on' : 'off'}`;
+    renderStatsText(lastMeasuredFps);
   }
 }
 
@@ -141,6 +174,46 @@ const composer = setupBloom(
   requestedAaMode,
   bloomEnabled
 );
+
+const potatoBtn = document.getElementById('potato-mode-btn');
+function applyPotatoMode(enabled, persist = true) {
+  const wasPotato = potatoMode;
+  potatoMode = Boolean(enabled);
+
+  if (potatoMode) {
+    if (!wasPotato) {
+      savedPixelRatio = renderer.getPixelRatio();
+    }
+    renderer.setPixelRatio(1);
+    if (composer._bloomPass) {
+      composer._bloomPass.enabled = false;
+    }
+  } else {
+    renderer.setPixelRatio(savedPixelRatio);
+    if (composer._bloomPass) {
+      composer._bloomPass.enabled = bloomEnabled;
+    }
+  }
+
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  updateComposerSize(composer, renderer, window.innerWidth, window.innerHeight);
+
+  if (potatoBtn) {
+    potatoBtn.classList.toggle('active', potatoMode);
+    potatoBtn.setAttribute('aria-pressed', potatoMode ? 'true' : 'false');
+  }
+  if (persist) {
+    writeStoredPotatoMode(potatoMode);
+  }
+  if (statsEl) {
+    renderStatsText(lastMeasuredFps);
+  }
+}
+
+applyPotatoMode(potatoMode, false);
+potatoBtn?.addEventListener('click', () => {
+  applyPotatoMode(!potatoMode, true);
+});
 
 // Procedural Polar Grid with 3D North Compass Arrow
 let polarGrid = createPolarGrid(currentConfig.radiusKm, currentConfig.radiusKm / 4, 12);
@@ -506,8 +579,12 @@ function animate() {
 
   celestialManager.checkHover();
 
-  // Render 3D WebGL scene through UnrealBloomPass
-  composer.render();
+  // Render 3D WebGL scene (bypass postprocessing chain in potato mode)
+  if (potatoMode) {
+    renderer.render(scene, camera);
+  } else {
+    composer.render();
+  }
   updateStats();
 
   // Clear 2D SVG overlay (all text and ISS are now purely 3D WebGL vectors)

@@ -85,6 +85,16 @@
       background: rgba(0, 229, 255, 0.2);
       box-shadow: 0 0 14px rgba(0, 229, 255, 0.5);
     }
+    .hud-btn.active {
+      background: rgba(255, 143, 0, 0.22);
+      border-color: #ffaa00;
+      color: #ffaa00;
+      box-shadow: 0 0 12px rgba(255, 170, 0, 0.45);
+    }
+    .hud-btn.active:hover {
+      background: rgba(255, 143, 0, 0.35);
+      box-shadow: 0 0 16px rgba(255, 170, 0, 0.65);
+    }
 
     /* LAN settings QR (top-right) */
     #settings-qr-block {
@@ -248,6 +258,7 @@
     <div id="status-pill" style="font-size: 10px; color: #00e5ff; border: 1px solid #00e5ff; padding: 4px 8px; border-radius: 2px;">
       FEED: SIM + WS
     </div>
+    <button class="hud-btn" id="potato-mode-btn">POTATO MODE</button>
     <button class="hud-btn" id="open-settings-btn">SETTINGS [SYS]</button>
   </div>
 

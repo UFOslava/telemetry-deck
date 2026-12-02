@@ -1,6 +1,7 @@
 import io
 import os
 import json
+import time
 import socket
 import asyncio
 import httpx
@@ -248,22 +249,133 @@ async def get_tomtom_roads():
             return json.load(f)
     return {"elements": [], "source": "empty"}
 
+WEATHER_LOCATION = "Yokneam Illit / Carmel Ridge"
+WEATHER_TIMEZONE = "Asia/Jerusalem"
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+
+_weather_cache: dict = {
+    "data": None,
+    "fetched_at": 0.0,
+}
+
+
+def _map_wmo_weather(code) -> tuple[str, str]:
+    """Map a WMO weather code to (condition, icon) using the fixed icon set."""
+    if code is None:
+        return ("WEATHER UNAVAILABLE", "cloudy")
+    try:
+        c = int(code)
+    except (TypeError, ValueError):
+        return ("CLOUDY", "cloudy")
+
+    if c == 0:
+        return ("CLEAR SKY", "sunny")
+    if c in (1, 2):
+        return ("PARTLY CLOUDY", "partly")
+    if c == 3:
+        return ("OVERCAST", "cloudy")
+    if c in (45, 48):
+        return ("FOG", "fog")
+    if 51 <= c <= 57:
+        return ("DRIZZLE", "drizzle")
+    if (61 <= c <= 67) or (80 <= c <= 82):
+        return ("RAIN", "rain")
+    if (71 <= c <= 77) or (85 <= c <= 86):
+        return ("SNOW", "snow")
+    if 95 <= c <= 99:
+        return ("THUNDERSTORM", "storm")
+    return ("CLOUDY", "cloudy")
+
+
+def _degrees_to_compass(degrees) -> str | None:
+    if degrees is None:
+        return None
+    try:
+        deg = float(degrees)
+    except (TypeError, ValueError):
+        return None
+    directions = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+    idx = int(((deg % 360.0) + 22.5) // 45.0) % 8
+    return directions[idx]
+
+
+def _weather_unavailable() -> dict:
+    return {
+        "location": WEATHER_LOCATION,
+        "temperature": None,
+        "temp_min": None,
+        "temp_max": None,
+        "condition": "WEATHER UNAVAILABLE",
+        "icon": "cloudy",
+        "humidity": None,
+        "wind_kmh": None,
+        "wind_dir": None,
+        "timezone": WEATHER_TIMEZONE,
+        "observed_at": None,
+        "stale": True,
+    }
+
+
 @app.get("/api/weather")
 async def get_weather():
-    # Returns real-time or modeled meteorological telemetry for center coordinates
-    # Defaulting to Yokneam Illit / Carmel Ridge timezone Asia/Jerusalem
-    return {
-        "location": "Yokneam Illit / Carmel Ridge",
-        "temperature": 24,
-        "temp_min": 16,
-        "temp_max": 28,
-        "condition": "CLEAR SKY",
-        "icon": "sunny",
-        "humidity": 48,
-        "wind_kmh": 14,
-        "wind_dir": "NW",
-        "timezone": "Asia/Jerusalem"
+    """Fetch and cache real-time meteorological telemetry from Open-Meteo."""
+    now = time.time()
+    cached_data = _weather_cache["data"]
+    if cached_data is not None and (now - _weather_cache["fetched_at"]) < settings.WEATHER_POLL_INTERVAL:
+        return cached_data
+
+    params = {
+        "latitude": settings.CENTER_LAT,
+        "longitude": settings.CENTER_LON,
+        "current": "temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m",
+        "daily": "temperature_2m_max,temperature_2m_min",
+        "timezone": WEATHER_TIMEZONE,
+        "forecast_days": 1,
     }
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(OPEN_METEO_URL, params=params)
+            resp.raise_for_status()
+            payload = resp.json()
+
+        current = payload.get("current") or {}
+        daily = payload.get("daily") or {}
+
+        temp_raw = current.get("temperature_2m")
+        if temp_raw is None:
+            raise ValueError("Missing current.temperature_2m in Open-Meteo response")
+
+        min_list = daily.get("temperature_2m_min") or []
+        max_list = daily.get("temperature_2m_max") or []
+        temp_min = round(min_list[0]) if len(min_list) > 0 and min_list[0] is not None else None
+        temp_max = round(max_list[0]) if len(max_list) > 0 and max_list[0] is not None else None
+
+        humidity_raw = current.get("relative_humidity_2m")
+        wind_raw = current.get("wind_speed_10m")
+        condition, icon = _map_wmo_weather(current.get("weather_code"))
+
+        result = {
+            "location": WEATHER_LOCATION,
+            "temperature": round(temp_raw),
+            "temp_min": temp_min,
+            "temp_max": temp_max,
+            "condition": condition,
+            "icon": icon,
+            "humidity": round(humidity_raw) if humidity_raw is not None else None,
+            "wind_kmh": round(wind_raw) if wind_raw is not None else None,
+            "wind_dir": _degrees_to_compass(current.get("wind_direction_10m")),
+            "timezone": payload.get("timezone") or WEATHER_TIMEZONE,
+            "observed_at": current.get("time"),
+            "stale": False,
+        }
+        _weather_cache["data"] = result
+        _weather_cache["fetched_at"] = now
+        return result
+    except Exception:
+        if cached_data is not None:
+            return {**cached_data, "stale": True}
+        return _weather_unavailable()
 
 
 @app.websocket("/ws/telemetry")
