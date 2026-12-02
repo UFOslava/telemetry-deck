@@ -681,3 +681,24 @@ if (import.meta.env.DEV) {
 }
 
 animate();
+
+// Screen Wake Lock (keep kiosk/tablet displays awake while visible; disable with ?wakelock=0)
+const wakeLockEnabled = urlParams.get('wakelock') !== '0';
+let wakeLock = null;
+async function acquireWakeLock() {
+  if (!wakeLockEnabled || !('wakeLock' in navigator) || document.visibilityState !== 'visible' || wakeLock) return;
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', () => {
+      wakeLock = null;
+    });
+  } catch (e) {
+    /* ignore: unsupported, denied, or low battery */
+  }
+}
+acquireWakeLock();
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') acquireWakeLock();
+});
+window.addEventListener('pointerdown', acquireWakeLock, { passive: true });
+window.addEventListener('keydown', acquireWakeLock, { passive: true });
